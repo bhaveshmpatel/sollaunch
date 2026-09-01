@@ -101,12 +101,15 @@ export default function TokensPage() {
       })
 
       if (result.success) {
-        // Update token supply in state
+        // token.supply is stored as the human-readable amount (before decimal scaling)
+        // mintAmount is also human-readable, so we can add them directly
         const newSupply = (BigInt(selectedToken.supply) + BigInt(mintAmount)).toString()
         updateToken(selectedToken.id, { supply: newSupply })
+        // Keep selectedToken in sync for accurate display in the dialog
+        setSelectedToken((prev) => prev ? { ...prev, supply: newSupply } : prev)
         setActionResult({
           success: true,
-          message: `Successfully minted ${Number(mintAmount).toLocaleString()} tokens!`,
+          message: `Successfully minted ${Number(mintAmount).toLocaleString()} ${selectedToken.symbol} tokens!`,
         })
       } else {
         setActionResult({ success: false, message: result.error || "Failed to mint tokens" })
@@ -221,8 +224,10 @@ export default function TokensPage() {
         // Update local state
         if (type === "mint") {
           updateToken(selectedToken.id, { hasMint: false })
+          setSelectedToken((prev) => prev ? { ...prev, hasMint: false } : prev)
         } else {
           updateToken(selectedToken.id, { hasFreeze: false })
+          setSelectedToken((prev) => prev ? { ...prev, hasFreeze: false } : prev)
         }
         setActionResult({
           success: true,

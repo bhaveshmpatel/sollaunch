@@ -48,6 +48,81 @@ export function getExplorerUrl(address: string, type: "token" | "tx" | "address"
   }
 }
 
+/**
+ * Robust send-and-confirm that works around Solana's aggressive mempool drops.
+ *
+ * Strategy:
+ *  1. Send with skipPreflight=true so the transaction enters the validator ASAP
+ *     without the extra round-trip of preflight simulation.
+ *  2. Every 2 seconds re-broadcast the SAME serialized bytes to keep the tx
+ *     visible to validators (mempool entries expire after ~20 seconds of inactivity).
+ *  3. Poll getSignatureStatus every 2 seconds instead of using confirmTransaction's
+ *     passive WebSocket listener (which can miss events on RPC node failover).
+ *  4. Stop once: confirmed/finalized, or tx errored on-chain, or lastValidBlockHeight
+ *     has been exceeded (expiry).
+ */
+async function sendAndConfirmWithRetry(
+  connection: Connection,
+  rawTransaction: Buffer | Uint8Array,
+  blockhash: string,
+  lastValidBlockHeight: number,
+): Promise<string> {
+  // Initial send
+  const signature = await connection.sendRawTransaction(rawTransaction, {
+    skipPreflight: true,   // skip preflight — submit to validator immediately
+    maxRetries: 0,         // we handle retries manually below
+  });
+  console.log("Transaction sent, signature:", signature);
+
+  const POLL_INTERVAL_MS = 2000;
+  const startTime = Date.now();
+  const MAX_WAIT_MS = 90_000; // 90 second hard cap
+
+  while (Date.now() - startTime < MAX_WAIT_MS) {
+    // Check if the blockhash is still alive
+    const currentBlockHeight = await connection.getBlockHeight("confirmed");
+    if (currentBlockHeight > lastValidBlockHeight) {
+      throw new Error(
+        `Transaction expired: block height exceeded. ` +
+        `currentHeight=${currentBlockHeight}, lastValidHeight=${lastValidBlockHeight}. ` +
+        `This can happen on congested networks — please try again.`
+      );
+    }
+
+    // Poll the transaction status
+    const statusResult = await connection.getSignatureStatus(signature, {
+      searchTransactionHistory: false,
+    });
+    const status = statusResult?.value;
+
+    if (status) {
+      // On-chain error
+      if (status.err) {
+        throw new Error(`Transaction failed on-chain: ${JSON.stringify(status.err)}`);
+      }
+      // Confirmed or finalized → success
+      if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
+        console.log(`Transaction confirmed (${status.confirmationStatus})!`);
+        return signature;
+      }
+    }
+
+    // Re-broadcast to keep the transaction alive in the mempool
+    try {
+      await connection.sendRawTransaction(rawTransaction, {
+        skipPreflight: true,
+        maxRetries: 0,
+      });
+    } catch {
+      // Re-broadcast errors (e.g. "already processed") are expected and safe to ignore
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+
+  throw new Error("Transaction confirmation timed out after 90 seconds. Please try again.");
+}
+
 export interface CreateTokenParams {
   name: string;
   symbol: string;
@@ -97,7 +172,7 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       mint: mintPublicKey,
       name: name,
       symbol: symbol,
-      uri: tokenUri, // Use image as URI (can be data URL or hosted URL)
+      uri: tokenUri,
       additionalMetadata: description ? [["description", description]] : [],
     };
 
@@ -109,22 +184,20 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
     const metadataLen = pack(metadata).length;
     const finalMintLen = mintLen + metadataExtension + metadataLen;
 
-    // Get the minimum lamports required for rent exemption of base account
-    const lamports = await connection.getMinimumBalanceForRentExemption(mintLen);
-    console.log("Minimum lamports for base rent exemption:", lamports);
-
-    // Get the extra lamports required for the metadata expansion
-    const finalLamports = await connection.getMinimumBalanceForRentExemption(finalMintLen);
+    // Run all async preparation calls in parallel to minimize time before blockhash fetch
+    console.log("Preparing transaction data...");
+    const [lamports, finalLamports, associatedTokenAccount] = await Promise.all([
+      connection.getMinimumBalanceForRentExemption(mintLen),
+      connection.getMinimumBalanceForRentExemption(finalMintLen),
+      getAssociatedTokenAddress(mintPublicKey, walletPublicKey, false, TOKEN_2022_PROGRAM_ID),
+    ]);
     const extraLamports = finalLamports - lamports;
-
-    // Get the associated token account for the user
-    const associatedTokenAccount = await getAssociatedTokenAddress(mintPublicKey, walletPublicKey, false, TOKEN_2022_PROGRAM_ID);
     console.log("Associated token account address:", associatedTokenAccount.toBase58());
 
     // Calculate the total supply with decimals
     const supplyBigInt = BigInt(totalSupply) * BigInt(10 ** decimals);
 
-    // Create the transaction
+    // Build the transaction (all synchronous from here)
     const transaction = new Transaction();
 
     // 1. Create mint account with STRICT space for base + pointers
@@ -143,7 +216,7 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       createInitializeMetadataPointerInstruction(
         mintPublicKey,
         walletPublicKey, // authority
-        mintPublicKey, // metadata address (self-referencing for embedded metadata)
+        mintPublicKey,   // metadata address (self-referencing for embedded metadata)
         TOKEN_2022_PROGRAM_ID,
       ),
     );
@@ -153,8 +226,8 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       createInitializeMintInstruction(
         mintPublicKey,
         decimals,
-        walletPublicKey, // mint authority
-        hasFreeze ? walletPublicKey : null, // freeze authority
+        walletPublicKey,                        // mint authority
+        hasFreeze ? walletPublicKey : null,      // freeze authority
         TOKEN_2022_PROGRAM_ID,
       ),
     );
@@ -180,7 +253,7 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
         symbol: metadata.symbol,
         uri: metadata.uri,
         mintAuthority: walletPublicKey,
-        updateAuthority: walletPublicKey, // Initialize with wallet authority
+        updateAuthority: walletPublicKey,
       }),
     );
 
@@ -196,7 +269,7 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       );
     }
 
-    // 5. Add description as additional metadata field if present
+    // 6. Add description as additional metadata field if present
     if (description) {
       transaction.add(
         createUpdateFieldInstruction({
@@ -209,41 +282,47 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       );
     }
 
-    // 6. Create associated token account
+    // 7. Create associated token account
     transaction.add(
       createAssociatedTokenAccountInstruction(
-        walletPublicKey, // payer
+        walletPublicKey,        // payer
         associatedTokenAccount, // associated token account
-        walletPublicKey, // owner
-        mintPublicKey, // mint
+        walletPublicKey,        // owner
+        mintPublicKey,          // mint
         TOKEN_2022_PROGRAM_ID,
       ),
     );
 
-    // 7. Mint tokens to the associated token account
+    // 8. Mint tokens to the associated token account
     transaction.add(
       createMintToInstruction(
-        mintPublicKey, // mint
+        mintPublicKey,          // mint
         associatedTokenAccount, // destination
-        walletPublicKey, // authority
-        supplyBigInt, // amount
+        walletPublicKey,        // authority
+        supplyBigInt,           // amount
         [],
         TOKEN_2022_PROGRAM_ID,
       ),
     );
 
-    // 8. Revoke mint authority if user doesn't want to retain it
+    // 9. Revoke mint authority if user doesn't want to retain it
     if (!hasMint) {
       transaction.add(createSetAuthorityInstruction(mintPublicKey, walletPublicKey, AuthorityType.MintTokens, null, [], TOKEN_2022_PROGRAM_ID));
     }
 
+    // Fetch blockhash as LATE as possible (right before signing) to maximise the validity window.
     console.log("Getting latest blockhash...");
-    // Get recent blockhash
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
-    // Sign with wallet first so it doesn't strip the partial signatures
+    // Partially sign with the mint keypair FIRST (before wallet signs).
+    // The wallet's signTransaction finalises the signature over the current tx bytes,
+    // so mintKeypair must sign first, then the wallet completes the multi-sig.
+    console.log("Partially signing with mint keypair...");
+    transaction.partialSign(mintKeypair);
+
+    // Now request the wallet to complete the multi-sig
     console.log("Requesting wallet signature...");
     let signedTransaction;
     try {
@@ -253,27 +332,9 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       throw new Error("Transaction signing rejected or failed");
     }
 
-    console.log("Partially signing with mint keypair...");
-    // Partially sign with the mint keypair
-    signedTransaction.partialSign(mintKeypair);
-
-    console.log("Sending raw transaction...");
-    // Send and confirm transaction
+    // Send with aggressive retry / re-broadcast loop (fixes "block height exceeded" errors)
     const rawTransaction = signedTransaction.serialize();
-    const signature = await connection.sendRawTransaction(rawTransaction, {
-      skipPreflight: false,
-      preflightCommitment: "confirmed",
-    });
-    console.log("Transaction sent, signature:", signature);
-
-    // Wait for confirmation
-    console.log("Waiting for confirmation...");
-    await connection.confirmTransaction({
-      blockhash,
-      lastValidBlockHeight,
-      signature,
-    });
-    console.log("Transaction confirmed!");
+    const signature = await sendAndConfirmWithRetry(connection, rawTransaction, blockhash, lastValidBlockHeight);
 
     return {
       success: true,
@@ -310,21 +371,15 @@ export async function mintMoreTokens(params: MintMoreParams): Promise<{ success:
     const supplyBigInt = BigInt(amount) * BigInt(10 ** decimals);
 
     const transaction = new Transaction();
-
     transaction.add(createMintToInstruction(mintPublicKey, associatedTokenAccount, walletPublicKey, supplyBigInt, [], TOKEN_2022_PROGRAM_ID));
 
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
     const signedTransaction = await signTransaction(transaction);
     const rawTransaction = signedTransaction.serialize();
-    const signature = await connection.sendRawTransaction(rawTransaction, {
-      skipPreflight: false,
-      preflightCommitment: "confirmed",
-    });
-
-    await connection.confirmTransaction({ blockhash, lastValidBlockHeight, signature });
+    const signature = await sendAndConfirmWithRetry(connection, rawTransaction, blockhash, lastValidBlockHeight);
 
     return { success: true, signature };
   } catch (error: any) {
@@ -351,21 +406,15 @@ export async function freezeTokenAccount(params: FreezeParams): Promise<{ succes
     const tokenAccount = await getAssociatedTokenAddress(mintPublicKey, targetPublicKey, false, TOKEN_2022_PROGRAM_ID);
 
     const transaction = new Transaction();
-
     transaction.add(createFreezeAccountInstruction(tokenAccount, mintPublicKey, walletPublicKey, [], TOKEN_2022_PROGRAM_ID));
 
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
     const signedTransaction = await signTransaction(transaction);
     const rawTransaction = signedTransaction.serialize();
-    const signature = await connection.sendRawTransaction(rawTransaction, {
-      skipPreflight: false,
-      preflightCommitment: "confirmed",
-    });
-
-    await connection.confirmTransaction({ blockhash, lastValidBlockHeight, signature });
+    const signature = await sendAndConfirmWithRetry(connection, rawTransaction, blockhash, lastValidBlockHeight);
 
     return { success: true, signature };
   } catch (error: any) {
@@ -385,21 +434,15 @@ export async function thawTokenAccount(params: FreezeParams): Promise<{ success:
     const tokenAccount = await getAssociatedTokenAddress(mintPublicKey, targetPublicKey, false, TOKEN_2022_PROGRAM_ID);
 
     const transaction = new Transaction();
-
     transaction.add(createThawAccountInstruction(tokenAccount, mintPublicKey, walletPublicKey, [], TOKEN_2022_PROGRAM_ID));
 
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
     const signedTransaction = await signTransaction(transaction);
     const rawTransaction = signedTransaction.serialize();
-    const signature = await connection.sendRawTransaction(rawTransaction, {
-      skipPreflight: false,
-      preflightCommitment: "confirmed",
-    });
-
-    await connection.confirmTransaction({ blockhash, lastValidBlockHeight, signature });
+    const signature = await sendAndConfirmWithRetry(connection, rawTransaction, blockhash, lastValidBlockHeight);
 
     return { success: true, signature };
   } catch (error: any) {
@@ -424,7 +467,6 @@ export async function updateTokenMetadata(params: UpdateMetadataParams): Promise
     const mintPublicKey = new PublicKey(mintAddress);
 
     const transaction = new Transaction();
-
     transaction.add(
       createUpdateFieldInstruction({
         programId: TOKEN_2022_PROGRAM_ID,
@@ -435,18 +477,13 @@ export async function updateTokenMetadata(params: UpdateMetadataParams): Promise
       }),
     );
 
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
     const signedTransaction = await signTransaction(transaction);
     const rawTransaction = signedTransaction.serialize();
-    const signature = await connection.sendRawTransaction(rawTransaction, {
-      skipPreflight: false,
-      preflightCommitment: "confirmed",
-    });
-
-    await connection.confirmTransaction({ blockhash, lastValidBlockHeight, signature });
+    const signature = await sendAndConfirmWithRetry(connection, rawTransaction, blockhash, lastValidBlockHeight);
 
     return { success: true, signature };
   } catch (error: any) {
@@ -470,21 +507,15 @@ export async function revokeAuthority(params: RevokeAuthorityParams): Promise<{ 
     const mintPublicKey = new PublicKey(mintAddress);
 
     const transaction = new Transaction();
-
     transaction.add(createSetAuthorityInstruction(mintPublicKey, walletPublicKey, authorityType === "mint" ? AuthorityType.MintTokens : AuthorityType.FreezeAccount, null, [], TOKEN_2022_PROGRAM_ID));
 
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
     const signedTransaction = await signTransaction(transaction);
     const rawTransaction = signedTransaction.serialize();
-    const signature = await connection.sendRawTransaction(rawTransaction, {
-      skipPreflight: false,
-      preflightCommitment: "confirmed",
-    });
-
-    await connection.confirmTransaction({ blockhash, lastValidBlockHeight, signature });
+    const signature = await sendAndConfirmWithRetry(connection, rawTransaction, blockhash, lastValidBlockHeight);
 
     return { success: true, signature };
   } catch (error: any) {
@@ -508,8 +539,18 @@ export async function requestAirdrop(publicKey: string, amount = 1): Promise<boo
   try {
     const connection = new Connection("https://api.devnet.solana.com", "confirmed");
     const signature = await connection.requestAirdrop(new PublicKey(publicKey), amount * 1_000_000_000);
-    await connection.confirmTransaction(signature);
-    return true;
+
+    // Poll for confirmation
+    const start = Date.now();
+    while (Date.now() - start < 60_000) {
+      const status = await connection.getSignatureStatus(signature, { searchTransactionHistory: false });
+      if (status?.value?.confirmationStatus === "confirmed" || status?.value?.confirmationStatus === "finalized") {
+        return true;
+      }
+      if (status?.value?.err) throw new Error("Airdrop transaction failed on-chain");
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    return false;
   } catch (error) {
     console.error("[v0] Airdrop error:", error);
     return false;

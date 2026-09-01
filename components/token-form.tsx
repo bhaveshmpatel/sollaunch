@@ -262,6 +262,30 @@ export function TokenForm() {
                   <p className="text-cyan-400">Stored as on-chain URI</p>
                 </div>
               </div>
+              {tokenConfig.image && tokenConfig.image.startsWith("data:") && (
+                <div className="flex items-start gap-2 rounded-md border border-yellow-500/30 bg-yellow-500/10 p-2 text-xs text-yellow-400">
+                  <span className="mt-0.5">⚠️</span>
+                  <span>
+                    Local images can't be stored on-chain. For persistent token art, upload your image to{" "}
+                    <a href="https://www.pinata.cloud/" target="_blank" rel="noopener noreferrer" className="underline">Pinata (IPFS)</a>{" "}
+                    or{" "}
+                    <a href="https://www.arweave.org/" target="_blank" rel="noopener noreferrer" className="underline">Arweave</a>{" "}
+                    and paste the URL here instead.
+                  </span>
+                </div>
+              )}
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">Or paste a hosted image URL (IPFS, Arweave, HTTPS)</p>
+                <Input
+                  placeholder="https://... or ipfs://..."
+                  value={tokenConfig.image && !tokenConfig.image.startsWith("data:") ? tokenConfig.image : ""}
+                  onChange={(e) =>
+                    setTokenConfig((prev) => ({ ...prev, image: e.target.value || null }))
+                  }
+                  className="bg-input text-xs font-mono"
+                  disabled={deployStatus === "success"}
+                />
+              </div>
             </div>
           </CardContent>
         </Card>
