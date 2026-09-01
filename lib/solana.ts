@@ -15,7 +15,7 @@ import {
   createFreezeAccountInstruction,
   createThawAccountInstruction,
 } from "@solana/spl-token";
-import { createInitializeInstruction, createUpdateFieldInstruction, pack, type TokenMetadata } from "@solana/spl-token-metadata";
+import { createInitializeInstruction, createUpdateFieldInstruction, createUpdateAuthorityInstruction, pack, type TokenMetadata } from "@solana/spl-token-metadata";
 
 export const SOLANA_NETWORK = "devnet";
 export const SOLANA_RPC_URL = "https://solana-devnet.g.alchemy.com/v2/-uYBWLBV3jMzW5IBmjOZt";
@@ -101,14 +101,21 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       additionalMetadata: description ? [["description", description]] : [],
     };
 
-    // Calculate space needed for metadata extension
+    // Calculate space needed for base mint and metadata pointer
+    const mintLen = getMintLen([ExtensionType.MetadataPointer]);
+
+    // Calculate final size with TokenMetadata extension
     const metadataExtension = TYPE_SIZE + LENGTH_SIZE;
     const metadataLen = pack(metadata).length;
-    const mintLen = getMintLen([ExtensionType.MetadataPointer]) + metadataExtension + metadataLen;
+    const finalMintLen = mintLen + metadataExtension + metadataLen;
 
-    // Get the minimum lamports required for rent exemption
+    // Get the minimum lamports required for rent exemption of base account
     const lamports = await connection.getMinimumBalanceForRentExemption(mintLen);
-    console.log("Minimum lamports for rent exemption:", lamports);
+    console.log("Minimum lamports for base rent exemption:", lamports);
+
+    // Get the extra lamports required for the metadata expansion
+    const finalLamports = await connection.getMinimumBalanceForRentExemption(finalMintLen);
+    const extraLamports = finalLamports - lamports;
 
     // Get the associated token account for the user
     const associatedTokenAccount = await getAssociatedTokenAddress(mintPublicKey, walletPublicKey, false, TOKEN_2022_PROGRAM_ID);
@@ -120,7 +127,7 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
     // Create the transaction
     const transaction = new Transaction();
 
-    // 1. Create mint account with space for metadata
+    // 1. Create mint account with STRICT space for base + pointers
     transaction.add(
       SystemProgram.createAccount({
         fromPubkey: walletPublicKey,
@@ -152,7 +159,18 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       ),
     );
 
-    // 4. Initialize token metadata
+    // 4. Transfer the extra lamports for the metadata expansion (realloc)
+    if (extraLamports > 0) {
+      transaction.add(
+        SystemProgram.transfer({
+          fromPubkey: walletPublicKey,
+          toPubkey: mintPublicKey,
+          lamports: extraLamports,
+        })
+      );
+    }
+
+    // 5. Initialize token metadata
     transaction.add(
       createInitializeInstruction({
         programId: TOKEN_2022_PROGRAM_ID,
@@ -162,9 +180,21 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
         symbol: metadata.symbol,
         uri: metadata.uri,
         mintAuthority: walletPublicKey,
-        updateAuthority: isMutable ? walletPublicKey : null,
+        updateAuthority: walletPublicKey, // Initialize with wallet authority
       }),
     );
+
+    // If not mutable, revoke update authority immediately
+    if (!isMutable) {
+      transaction.add(
+        createUpdateAuthorityInstruction({
+          programId: TOKEN_2022_PROGRAM_ID,
+          metadata: mintPublicKey,
+          oldAuthority: walletPublicKey,
+          newAuthority: null,
+        }),
+      );
+    }
 
     // 5. Add description as additional metadata field if present
     if (description) {
@@ -213,12 +243,8 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
     transaction.recentBlockhash = blockhash;
     transaction.feePayer = walletPublicKey;
 
-    console.log("Partially signing with mint keypair...");
-    // Partially sign with the mint keypair
-    transaction.partialSign(mintKeypair);
-
+    // Sign with wallet first so it doesn't strip the partial signatures
     console.log("Requesting wallet signature...");
-    // Sign with wallet
     let signedTransaction;
     try {
       signedTransaction = await signTransaction(transaction);
@@ -226,6 +252,10 @@ export async function createToken(params: CreateTokenParams): Promise<CreateToke
       console.error("Signing failed:", signError);
       throw new Error("Transaction signing rejected or failed");
     }
+
+    console.log("Partially signing with mint keypair...");
+    // Partially sign with the mint keypair
+    signedTransaction.partialSign(mintKeypair);
 
     console.log("Sending raw transaction...");
     // Send and confirm transaction
